@@ -183,6 +183,13 @@ struct AllPhotosView: View {
     @State private var anchor: URL?
     @StateObject private var copied = CopyFeedback()
     @FocusState private var focused: Bool
+    @State private var columns = 1
+    /// The photo last reached with an arrow key, which is scrolled into view.
+    @State private var keyboardTarget: URL?
+
+    private static let cellWidth: CGFloat = 160
+    private static let spacing: CGFloat = 12
+    private static let margin: CGFloat = 16
 
     init(library: PhotoLibrary, open: @escaping (Photo) -> Void, close: @escaping () -> Void) {
         self.library = library
@@ -209,6 +216,12 @@ struct AllPhotosView: View {
         .focusEffectDisabled()
         .focused($focused)
         .onAppear { focused = true }
+        .onMoveCommand(perform: move)
+        .onKeyPress(.return) {
+            guard selection.count == 1, let photo = selectedPhotos.first else { return .ignored }
+            open(photo)
+            return .handled
+        }
         // Edit menu items; the key equivalents live on the header buttons.
         .onCommand(#selector(NSText.copy(_:)), perform: selection.isEmpty ? nil : copySelection)
         .onCommand(#selector(NSResponder.selectAll(_:)), perform: selectAll)
@@ -277,11 +290,49 @@ struct AllPhotosView: View {
     }
 
     private var grid: some View {
-        ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 160, maximum: 260), spacing: 12)], spacing: 12) {
-                ForEach(library.photos) { photo in cell(photo) }
+        ScrollViewReader { proxy in
+            scrollingGrid.onChange(of: keyboardTarget) { _, target in
+                if let target { proxy.scrollTo(target) }
             }
-            .padding([.horizontal, .bottom], 16)
+        }
+    }
+
+    private func move(_ direction: MoveCommandDirection) {
+        guard let photo = photo(toward: direction) else { return }
+        selection = [photo.url]
+        anchor = photo.url
+        keyboardTarget = photo.url
+    }
+
+    /// The photo an arrow key leads to. Starts at the newest when nothing is selected.
+    private func photo(toward direction: MoveCommandDirection) -> Photo? {
+        let photos = library.photos
+        guard let current = photos.firstIndex(where: { $0.url == anchor }) else { return photos.first }
+        let step = switch direction {
+        case .left: -1
+        case .right: 1
+        case .up: -columns
+        case .down: columns
+        @unknown default: 0
+        }
+        return photos.indices.contains(current + step) ? photos[current + step] : nil
+    }
+
+    private var scrollingGrid: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: Self.cellWidth, maximum: 260), spacing: Self.spacing)],
+                      spacing: Self.spacing) {
+                ForEach(library.photos) { photo in cell(photo).id(photo.id) }
+            }
+            .background {
+                // As many columns as fit, which is how an adaptive grid counts them.
+                GeometryReader { geometry in
+                    Color.clear.onChange(of: geometry.size.width, initial: true) { _, width in
+                        columns = max(1, Int((width + Self.spacing) / (Self.cellWidth + Self.spacing)))
+                    }
+                }
+            }
+            .padding([.horizontal, .bottom], Self.margin)
             .padding(.top, 4)
             .frame(maxWidth: .infinity)
             .background {
@@ -362,13 +413,15 @@ struct PhotoViewer: View {
     @State private var panStart: CGSize?
     @StateObject private var copied = CopyFeedback()
     @Binding private var isEditing: Bool
+    @Binding private var hasUnsavedDrawing: Bool
 
     private static let zoomRange: ClosedRange<CGFloat> = 1...8
 
-    init(library: PhotoLibrary, photo: Binding<Photo?>, isEditing: Binding<Bool>) {
+    init(library: PhotoLibrary, photo: Binding<Photo?>, isEditing: Binding<Bool>, hasUnsavedDrawing: Binding<Bool>) {
         self.library = library
         _photo = photo
         _isEditing = isEditing
+        _hasUnsavedDrawing = hasUnsavedDrawing
     }
 
     private var index: Int? { photo.flatMap { library.photos.firstIndex(of: $0) } }
@@ -377,7 +430,7 @@ struct PhotoViewer: View {
         ZStack {
             backdrop
             if isEditing, let image = fullImage {
-                MarkupEditor(image: image, library: library) { saved in
+                MarkupEditor(image: image, library: library, hasUnsavedDrawing: $hasUnsavedDrawing) { saved in
                     if let saved { photo = saved }
                     isEditing = false
                 }

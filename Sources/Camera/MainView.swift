@@ -8,11 +8,13 @@ struct MainView: View {
     @ObservedObject var settings: AppSettings
 
     @State private var flashOpacity = 0.0
+    @Environment(\.undoManager) private var undoManager
 
     var body: some View {
         Group {
             if model.openPhoto != nil {
-                PhotoViewer(library: library, photo: $model.openPhoto, isEditing: $model.isEditing)
+                PhotoViewer(library: library, photo: $model.openPhoto, isEditing: $model.isEditing,
+                            hasUnsavedDrawing: $model.hasUnsavedDrawing)
             } else if model.screen == .allPhotos {
                 AllPhotosView(library: library, open: { model.openPhoto = $0 }, close: { model.showCamera() })
             } else {
@@ -22,6 +24,7 @@ struct MainView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(white: 0.11))
         .onAppear { camera.start() }
+        .onChange(of: undoManager, initial: true) { _, manager in library.undoManager = manager }
         .onDisappear { model.cancelCountdown(); Task { await model.finishRecording(); camera.stop() } }
         .onChange(of: model.isShowingCamera) { _, showing in if !showing { model.cancelCountdown() } }
         .onChange(of: model.shotCount) { _, _ in
@@ -55,9 +58,12 @@ struct MainView: View {
                     HStack(spacing: 7) {
                         Circle().fill(.white).frame(width: 9, height: 9)
                         Text(start, style: .timer).monospacedDigit()
+                        if !model.recordingHasSound { Image(systemName: "mic.slash.fill") }
                     }
                     .pill(tint: .red)
-                    .accessibilityLabel("Recording")
+                    .help(model.recordingHasSound ? "Recording" : silentReason)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(model.recordingHasSound ? "Recording" : "Recording without sound")
                 }
                 Spacer()
                 ControlBar(model: model, camera: camera, settings: settings)
@@ -72,6 +78,12 @@ struct MainView: View {
             .animation(.snappy, value: model.recording)
             Color.white.opacity(flashOpacity).ignoresSafeArea().allowsHitTesting(false)
         }
+    }
+
+    private var silentReason: String {
+        settings.recordSound
+            ? "Recording without sound. Check that a microphone is connected and allowed in System Settings › Privacy & Security › Microphone."
+            : "Recording without sound. Turn sound on in Settings."
     }
 
     @ViewBuilder private var stage: some View {

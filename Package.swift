@@ -5,6 +5,7 @@ let package = Package(
     name: "Camera",
     platforms: [.macOS(.v14)],
     targets: [
-        .executableTarget(name: "Camera", path: "Sources/Camera")
+        .executableTarget(name: "Camera", path: "Sources/Camera"),
+        .testTarget(name: "CameraTests", dependencies: ["Camera"], path: "Tests/CameraTests"),
     ]
 )

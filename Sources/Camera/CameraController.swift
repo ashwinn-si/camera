@@ -34,6 +34,8 @@ final class CameraController: NSObject, ObservableObject {
     private var wantsRunning = false
     private var mirrored = true { didSet { updateFraming() } }
     private let recorder = VideoRecorder()
+    /// Called when a movie can no longer be written, for example because the disk is full.
+    var onRecordingFailure: (() -> Void)?
     /// Device the engine is running or being configured with; nil forces a reconfigure.
     private var activeDeviceID: String?
     /// Identifies the newest configure/stop request so that late completions are ignored.
@@ -47,6 +49,9 @@ final class CameraController: NSObject, ObservableObject {
         super.init()
 
         engine.frames.onFrame = { [recorder] in recorder.append($0, isMirrored: $1) }
+        recorder.onFailure = { [weak self] in
+            DispatchQueue.main.async { self?.onRecordingFailure?() }
+        }
         engine.frames.onSizeChange = { [weak self] size in
             DispatchQueue.main.async {
                 guard let self, size.width > 0, size.height > 0 else { return }
@@ -272,29 +277,32 @@ final class CameraController: NSObject, ObservableObject {
         recorder.setFraming(.init(viewAspect: viewAspect, zoom: zoom, center: zoomCenter, mirrored: mirrored))
     }
 
-    /// Records what the preview shows until `stopRecording`. Without microphone access the movie is silent.
-    func startRecording(audio: Bool) async throws {
+    /// Records what the preview shows until `stopRecording`. Without a usable microphone the movie is silent.
+    /// Returns whether sound is being recorded.
+    func startRecording(audio: Bool) async throws -> Bool {
         let hasAudio = audio ? await AVCaptureDevice.requestAccess(for: .audio) : false
         guard let frame = engine.frames.latest() else { throw CaptureEngine.error("The camera isn’t ready.") }
         updateFraming()
         let size = CGSize(width: CVPixelBufferGetWidth(frame.buffer), height: CVPixelBufferGetHeight(frame.buffer))
-        try await recorder.start(imageSize: size, videoClock: engine.session.synchronizationClock, audio: hasAudio)
+        return try await recorder.start(imageSize: size, videoClock: engine.session.synchronizationClock, audio: hasAudio)
     }
 
     /// A finished movie in the temporary folder.
     func stopRecording() async throws -> URL? { try await recorder.stop() }
 
-    func captureJPEG() async -> Data? {
-        // Everything up to the await is synchronous, so the frame and crop are from call time.
+    /// Grabs the frame and crop now and encodes them in the background. Nil if the camera has no current frame.
+    func captureJPEG() -> Task<Data?, Never>? {
         guard let frame = engine.frames.latest() else { return nil }
         let zoom = zoom, center = zoomCenter, viewAspect = viewAspect
         let flip = frame.isMirrored != mirrored
-        return await withCheckedContinuation { continuation in
-            JPEGEncoder.queue.async {
-                let data = autoreleasepool {
-                    JPEGEncoder.encode(frame.buffer, flip: flip, viewAspect: viewAspect, zoom: zoom, center: center)
+        return Task {
+            await withCheckedContinuation { continuation in
+                JPEGEncoder.queue.async {
+                    let data = autoreleasepool {
+                        JPEGEncoder.encode(frame.buffer, flip: flip, viewAspect: viewAspect, zoom: zoom, center: center)
+                    }
+                    continuation.resume(returning: data)
                 }
-                continuation.resume(returning: data)
             }
         }
     }

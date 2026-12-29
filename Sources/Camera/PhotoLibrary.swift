@@ -21,15 +21,24 @@ final class PhotoLibrary: ObservableObject {
     @Published private(set) var photos: [Photo] = []
     @Published var errorMessage: String?
 
+    /// The window's undo manager, so Edit > Undo brings back trashed photos.
+    weak var undoManager: UndoManager?
+
     private let settings: AppSettings
+    /// Used when the save folder can't be written, such as an unplugged drive.
+    private let fallbackFolder: URL
+    private let showInFinder: ([URL]) -> Void
     private var folder: URL
     private var reloadTask: Task<Void, Never>?
     private var reloadID = 0
     private var reportedUnreadable = false
     private var subscriptions: Set<AnyCancellable> = []
 
-    init(settings: AppSettings) {
+    init(settings: AppSettings, fallbackFolder: URL = AppSettings.defaultSaveFolder,
+         showInFinder: @escaping ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }) {
         self.settings = settings
+        self.fallbackFolder = fallbackFolder
+        self.showInFinder = showInFinder
         folder = settings.saveFolder
         // @Published emits in willSet, so use the emitted value rather than settings.saveFolder.
         settings.$saveFolder
@@ -81,15 +90,31 @@ final class PhotoLibrary: ObservableObject {
         await add { try PhotoFiles.write(jpeg, date: date, to: $0) }
     }
 
-    /// Moves a finished recording into the save folder.
+    /// Moves a finished recording into the save folder. If it can't be moved anywhere, the recording stays where it is.
     @discardableResult
     func save(video: URL, date: Date) async -> Photo? {
-        await add { try PhotoFiles.move(video: video, date: date, to: $0) }
+        let target = folder
+        let photo = await add { try PhotoFiles.move(video: video, date: date, to: $0) }
+        // The app may be quitting, when an alert would go unseen, so point at the file itself.
+        if let photo {
+            if photo.url.deletingLastPathComponent().path != target.path { showInFinder([photo.url]) }
+        } else if FileManager.default.fileExists(atPath: video.path) {
+            errorMessage = (errorMessage ?? "") + " The recording is still in a temporary folder, now shown in Finder. Move it somewhere safe."
+            showInFinder([video])
+        }
+        return photo
     }
 
     private func add(_ write: @escaping @Sendable (URL) throws -> Photo) async -> Photo? {
         let target = folder
         let result = await Task.detached(priority: .userInitiated) { Result { try write(target) } }.value
+        if case .failure(let error) = result, target.path != fallbackFolder.path {
+            let fallback = fallbackFolder
+            if let photo = await Task.detached(priority: .userInitiated, operation: { try? write(fallback) }).value {
+                errorMessage = "Couldn’t save to “\(target.path)”, so it was saved to “\(fallback.path)” instead. \(error.localizedDescription)"
+                return photo
+            }
+        }
         switch result {
         case .success(let photo):
             // The folder may have changed while writing: the file is safe, but not part of this list.
@@ -137,13 +162,37 @@ final class PhotoLibrary: ObservableObject {
         let removed = Set(photos)
         self.photos.removeAll { removed.contains($0) }
         Task {
-            let failure = await Task.detached(priority: .userInitiated) { () -> String? in
+            let (trashed, failure) = await Task.detached(priority: .userInitiated) { () -> ([TrashedPhoto], String?) in
+                var trashed: [TrashedPhoto] = []
                 var failure: String?
                 for photo in photos where FileManager.default.fileExists(atPath: photo.url.path) {
                     do {
-                        try FileManager.default.trashItem(at: photo.url, resultingItemURL: nil)
+                        var location: NSURL?
+                        try FileManager.default.trashItem(at: photo.url, resultingItemURL: &location)
+                        if let location { trashed.append(TrashedPhoto(photo: photo, location: location as URL)) }
                     } catch {
                         failure = "Couldn’t move “\(photo.url.lastPathComponent)” to the Trash. \(error.localizedDescription)"
+                    }
+                }
+                return (trashed, failure)
+            }.value
+            if let failure { errorMessage = failure }
+            if !trashed.isEmpty { registerUndo { $0.restore(trashed) } }
+            reload()
+        }
+    }
+
+    /// Puts trashed files back where they were; never replaces a file.
+    private func restore(_ trashed: [TrashedPhoto]) {
+        registerUndo { $0.trash(trashed.map(\.photo)) } // Becomes Redo.
+        Task {
+            let failure = await Task.detached(priority: .userInitiated) { () -> String? in
+                var failure: String?
+                for item in trashed {
+                    do {
+                        try FileManager.default.moveItem(at: item.location, to: item.photo.url)
+                    } catch {
+                        failure = "Couldn’t put back “\(item.photo.url.lastPathComponent)”. \(error.localizedDescription)"
                     }
                 }
                 return failure
@@ -151,6 +200,13 @@ final class PhotoLibrary: ObservableObject {
             if let failure { errorMessage = failure }
             reload()
         }
+    }
+
+    private func registerUndo(_ action: @escaping @MainActor (PhotoLibrary) -> Void) {
+        undoManager?.registerUndo(withTarget: self) { library in
+            MainActor.assumeIsolated { action(library) }
+        }
+        undoManager?.setActionName("Move to Trash")
     }
 
     func revealInFinder(_ photos: [Photo]) {
@@ -165,6 +221,11 @@ final class PhotoLibrary: ObservableObject {
             errorMessage = "Couldn’t open “\(folder.path)”. \(error.localizedDescription)"
         }
     }
+}
+
+private struct TrashedPhoto: Sendable {
+    let photo: Photo
+    let location: URL
 }
 
 /// File operations, free of actor state so they can run off the main thread.
@@ -201,15 +262,26 @@ private enum PhotoFiles {
     }
 
     static func move(video: URL, date: Date, to folder: URL) throws -> Photo {
-        try place(date: date, in: folder, fileExtension: "mov") { try FileManager.default.moveItem(at: video, to: $0) }
+        let files = FileManager.default
+        return try place(date: date, in: folder, fileExtension: "mov") {
+            try files.moveItem(at: video, to: $0)
+        } cleanUp: { temporary in
+            // This may be the only copy of the recording, so put it back rather than delete it.
+            if files.fileExists(atPath: video.path) {
+                try? files.removeItem(at: temporary)
+            } else {
+                try? files.moveItem(at: temporary, to: video)
+            }
+        }
     }
 
     /// Writes completely under a hidden name, then renames exclusively: never partial, never overwriting.
-    private static func place(date: Date, in folder: URL, fileExtension: String, write: (URL) throws -> Void) throws -> Photo {
+    private static func place(date: Date, in folder: URL, fileExtension: String, write: (URL) throws -> Void,
+                              cleanUp: (URL) -> Void = { try? FileManager.default.removeItem(at: $0) }) throws -> Photo {
         let files = FileManager.default
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
         let temporary = folder.appendingPathComponent(".Camera-\(UUID().uuidString).tmp", isDirectory: false)
-        defer { try? files.removeItem(at: temporary) }
+        defer { if files.fileExists(atPath: temporary.path) { cleanUp(temporary) } }
         try write(temporary)
         try? files.setAttributes([.creationDate: date, .modificationDate: date], ofItemAtPath: temporary.path)
 

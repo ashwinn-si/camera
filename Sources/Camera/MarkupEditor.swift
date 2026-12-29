@@ -87,6 +87,7 @@ struct Mark: Identifiable, Sendable {
 struct MarkupEditor: View {
     let image: CGImage
     let library: PhotoLibrary
+    @Binding var hasUnsavedDrawing: Bool
     /// Receives the saved copy, or nil if cancelled.
     let done: (Photo?) -> Void
 
@@ -115,6 +116,8 @@ struct MarkupEditor: View {
             .padding(.top, 6)
             .padding(.bottom, 16)
         }
+        .onChange(of: marks.isEmpty) { _, empty in hasUnsavedDrawing = !empty }
+        .onDisappear { hasUnsavedDrawing = false }
         .confirmationDialog("Discard your drawing?", isPresented: $confirmDiscard) {
             Button("Discard", role: .destructive) { done(nil) }
             Button("Keep Editing", role: .cancel) {}

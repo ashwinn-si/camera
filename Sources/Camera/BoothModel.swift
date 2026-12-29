@@ -20,6 +20,10 @@ final class BoothModel: ObservableObject {
     @Published var isEditing = false
     @Published var mode = Mode.photo
     @Published private(set) var recording = Recording.off
+    /// False while a video is being recorded without sound, whether by choice or for want of a microphone.
+    @Published private(set) var recordingHasSound = true
+    /// True while the markup editor holds a drawing that isn't saved.
+    @Published var hasUnsavedDrawing = false
     /// Seconds left while a timer is running.
     @Published private(set) var countdown: Int?
     /// Changes with every photo taken; drives the flash effect.
@@ -28,6 +32,9 @@ final class BoothModel: ObservableObject {
     private var countdownTask: Task<Void, Never>?
     private var keyMonitor: Any?
     private var recordingTask: Task<Void, Never>?
+    /// Photos still being encoded or written, by shot number.
+    private var photoTasks: [Int: Task<Void, Never>] = [:]
+    private var awakeActivity: NSObjectProtocol?
     private var subscriptions: Set<AnyCancellable> = []
     private let shutterSounds: [NSSound]
     private var nextSound = 0
@@ -49,6 +56,7 @@ final class BoothModel: ObservableObject {
             .filter { $0 != .running }
             .sink { [weak self] _ in self?.stopRecording() }
             .store(in: &subscriptions)
+        camera.onRecordingFailure = { [weak self] in self?.stopRecording() }
         settings.$mirror
             .sink { [camera] in camera.setMirrored($0) }
             .store(in: &subscriptions)
@@ -76,13 +84,23 @@ final class BoothModel: ObservableObject {
         guard isShowingCamera, camera.status == .running, recording == .off else { return }
         if mode == .video { return startRecording() }
         let date = Date()
-        Task {
-            guard let jpeg = await camera.captureJPEG() else { return }
+        // No click or flash unless there really is a picture.
+        guard let encoding = camera.captureJPEG() else {
+            library.errorMessage = "Couldn’t take the photo. The camera isn’t ready yet; try again in a moment."
+            return
+        }
+        shotCount += 1
+        let shot = shotCount
+        photoTasks[shot] = Task {
+            defer { photoTasks[shot] = nil }
+            guard let jpeg = await encoding.value else {
+                library.errorMessage = "Couldn’t save the photo. The picture could not be processed."
+                return
+            }
             if let photo = await library.save(jpeg, date: date), settings.autoCopy {
                 _ = library.copy([photo])
             }
         }
-        shotCount += 1
         if settings.shutterSound, !shutterSounds.isEmpty {
             let sound = shutterSounds[nextSound % shutterSounds.count]
             nextSound += 1
@@ -95,12 +113,17 @@ final class BoothModel: ObservableObject {
 
     private func startRecording() {
         recording = .starting
+        // Nobody touches the Mac during a long recording, which would otherwise let it sleep.
+        awakeActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleDisplaySleepDisabled], reason: "Recording a video")
         recordingTask = Task {
             do {
-                try await camera.startRecording(audio: settings.recordSound)
+                recordingHasSound = try await camera.startRecording(audio: settings.recordSound)
                 recording = .on(since: Date())
+                // The camera may have gone away while starting.
+                if camera.status != .running { stopRecording() }
             } catch {
-                recording = .off
+                recordingEnded()
                 library.errorMessage = "Couldn’t start recording. \(error.localizedDescription)"
             }
         }
@@ -117,8 +140,23 @@ final class BoothModel: ObservableObject {
             } catch {
                 library.errorMessage = "Couldn’t save the video. \(error.localizedDescription)"
             }
-            recording = .off
+            recordingEnded()
         }
+    }
+
+    private func recordingEnded() {
+        recording = .off
+        if let awakeActivity { ProcessInfo.processInfo.endActivity(awakeActivity) }
+        awakeActivity = nil
+    }
+
+    /// Work that would be lost if the app quit now.
+    var isSaving: Bool { recording != .off || !photoTasks.isEmpty }
+
+    /// Returns once every photo and video is on disk.
+    func finishSaving() async {
+        await finishRecording()
+        for task in photoTasks.values { await task.value }
     }
 
     /// Ends and saves any recording; returns once the file is in place.

@@ -11,6 +11,9 @@ final class VideoRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
         var mirrored: Bool
     }
 
+    /// Set once, before recording. Called when the movie can't be written any more.
+    var onFailure: (@Sendable () -> Void)?
+
     private let queue = DispatchQueue(label: "Camera.record", qos: .userInitiated)
     private let context = CIContext(options: [.cacheIntermediates: false])
     private let colorSpace = CGColorSpace(name: CGColorSpace.itur_709)!
@@ -32,15 +35,16 @@ final class VideoRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
 
     func setFraming(_ new: Framing) { lock.withLock { framing = new } }
 
-    func start(imageSize: CGSize, videoClock: CMClock?, audio: Bool) async throws {
-        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+    /// Returns whether sound is being recorded.
+    func start(imageSize: CGSize, videoClock: CMClock?, audio: Bool) async throws -> Bool {
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Bool, Error>) in
             queue.async {
                 done.resume(with: Result { try self.open(imageSize: imageSize, videoClock: videoClock, audio: audio) })
             }
         }
     }
 
-    private func open(imageSize: CGSize, videoClock: CMClock?, audio: Bool) throws {
+    private func open(imageSize: CGSize, videoClock: CMClock?, audio: Bool) throws -> Bool {
         let framing = lock.withLock { self.framing }
         // The movie keeps one size; zooming in scales the crop up to it.
         aspect = framing.viewAspect
@@ -93,6 +97,7 @@ final class VideoRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
         }
         self.writer = writer
         lock.withLock { active = true; pending = 0 }
+        return audioInput != nil
     }
 
     /// The finished movie in the temporary folder, or nil if nothing was recorded.
@@ -137,7 +142,16 @@ final class VideoRecorder: NSObject, AVCaptureAudioDataOutputSampleBufferDelegat
     }
 
     private func write(_ sample: CMSampleBuffer, isMirrored: Bool, framing: Framing) {
-        guard let writer, writer.status == .writing, let videoInput, let adaptor,
+        guard let writer else { return }
+        if writer.status == .failed {
+            let wasActive = lock.withLock { () -> Bool in
+                defer { active = false }
+                return active
+            }
+            if wasActive { onFailure?() }
+            return
+        }
+        guard writer.status == .writing, let videoInput, let adaptor,
               let source = CMSampleBufferGetImageBuffer(sample) else { return }
         let time = hostTime(CMSampleBufferGetPresentationTimeStamp(sample), from: videoClock)
         guard !lastVideoTime.isValid || time > lastVideoTime else { return }

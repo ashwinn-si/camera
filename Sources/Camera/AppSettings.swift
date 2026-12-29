@@ -8,7 +8,7 @@ final class AppSettings: ObservableObject {
     static let timerRange = 0...120
 
     /// ~/Pictures is not part of iCloud's "Desktop & Documents" sync, so photos stay on this Mac.
-    static let defaultSaveFolder = FileManager.default
+    nonisolated static let defaultSaveFolder = FileManager.default
         .urls(for: .picturesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Camera", isDirectory: true)
 
