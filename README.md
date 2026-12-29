@@ -1,3 +1,5 @@
+<img src="Resources/AppIcon.png" width="128" alt="Camera icon">
+
 # Camera
 
 A fast camera app for Mac that keeps everything on this Mac.

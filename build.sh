@@ -8,12 +8,11 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/Camera "$APP/Contents/MacOS/"
 cp Resources/Info.plist "$APP/Contents/"
-if [[ ! -f Resources/AppIcon.icns ]]; then
+if [[ ! -f Resources/AppIcon.icns || Resources/AppIcon.png -nt Resources/AppIcon.icns ]]; then
   SET=.build/AppIcon.iconset; mkdir -p "$SET"
-  swift Resources/make-icon.swift .build/icon.png
   for s in 16 32 128 256 512; do
-    sips -z $s $s .build/icon.png --out "$SET/icon_${s}x${s}.png" >/dev/null
-    sips -z $((s*2)) $((s*2)) .build/icon.png --out "$SET/icon_${s}x${s}@2x.png" >/dev/null
+    sips -z $s $s Resources/AppIcon.png --out "$SET/icon_${s}x${s}.png" >/dev/null
+    sips -z $((s*2)) $((s*2)) Resources/AppIcon.png --out "$SET/icon_${s}x${s}@2x.png" >/dev/null
   done
   iconutil -c icns "$SET" -o Resources/AppIcon.icns
 fi
